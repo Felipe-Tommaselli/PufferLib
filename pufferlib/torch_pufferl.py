@@ -233,13 +233,10 @@ class PuffeRL:
         self.start_time = time.time()
         self.profile = Profile(gpu=self.gpu)
         self.verbose = verbose
-        # An all-ones tilt is the stock equal-sum path: skip the broadcast multiply entirely.
-        rgw = config.get('reward_group_weights')
-        if (rgw is not None and self.num_critics > 1
-                and any(float(w) != 1.0 for w in rgw)):
-            self._reward_group_weights = torch.tensor(rgw, dtype=torch.float32, device=device)
-        else:
-            self._reward_group_weights = None
+        # Critic weights: start -> end, linear over the reward_group_schedule window (fractions of training).
+        w0 = config.get('reward_group_weights') or [1.0] * self.num_critics
+        self._rgw = torch.tensor([w0, config.get('reward_group_weights_end') or w0], dtype=torch.float32, device=device)
+        self._rgw_window = config.get('reward_group_schedule') or (0.0, 1.0)
 
         self.model_size = sum(p.numel() for p in policy.parameters() if p.requires_grad)
         if verbose:
@@ -365,6 +362,11 @@ class PuffeRL:
             learning_rate = lr_min + 0.5*(learning_rate - lr_min) * (1 + np.cos(np.pi * lr_ratio))
             self.optimizer.param_groups[0]['lr'] = learning_rate
 
+        # Normalized to a weighted average, so the gradient scale stays fixed as weights decay.
+        f0, f1 = self._rgw_window
+        w = torch.lerp(self._rgw[0], self._rgw[1], min(max((self.epoch / self.total_epochs - f0) / max(f1 - f0, 1e-8), 0.0), 1.0))
+        w = w / w.sum()
+
         # Transpose from [horizon, agents(, G)] (contiguous writes) to [agents, horizon(, G)]
         # (minibatch indexing). val/rew carry the reward-group axis; ter/lp stay scalar-per-agent.
         obs = self.observations.transpose(0, 1).contiguous()
@@ -422,7 +424,7 @@ class PuffeRL:
                     config['gae_lambda'], config['vtrace_rho_clip'], config['vtrace_c_clip'])
                 advantages[..., g] = adv_g
 
-            adv = advantages.abs().sum(axis=(1, 2))
+            adv = (advantages.abs() * w).sum(axis=(1, 2))
             prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
             prio_probs = (prio_weights + 1e-6)/(prio_weights.sum() + 1e-6)
             idx = torch.multinomial(prio_probs,
@@ -503,21 +505,19 @@ class PuffeRL:
             # then weight and sum groups into one scalar advantage for the shared policy surrogate.
             adv = mb_advantages
             adv = (adv - adv.mean(dim=(0, 1), keepdim=True)) / (adv.std(dim=(0, 1), keepdim=True) + 1e-8)
-            if self._reward_group_weights is not None:
-                adv = adv * self._reward_group_weights
-            adv = mb_prio * adv.sum(-1)
+            adv = mb_prio * (adv * w).sum(-1)
 
             pg_loss1 = -adv * ratio
             pg_loss2 = -adv * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
             pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-            # Per-critic clipped value loss, summed over groups (each critic against its own returns).
+            # Per-critic clipped value loss, weighted like the advantage (each critic against its own returns).
             newvalue = newvalue.view(mb_returns.shape)
             v_clipped = mb_values + torch.clamp(newvalue - mb_values, -vf_clip, vf_clip)
             v_loss_unclipped = (newvalue - mb_returns) ** 2
             v_loss_clipped = (v_clipped - mb_returns) ** 2
-            v_loss = 0.5*torch.max(v_loss_unclipped, v_loss_clipped).mean(dim=(0, 1)).sum()
             v_loss_groups = 0.5*torch.max(v_loss_unclipped, v_loss_clipped).mean(dim=(0, 1))
+            v_loss = (w * v_loss_groups).sum()
 
             entropy_loss = entropy.mean()
             stow_hold_loss, stow_arm_mean_abs, stow_sample_fraction = stow_hold_metrics(
@@ -571,12 +571,14 @@ class PuffeRL:
             losses['action_logstd_mean'] = self.policy.action_logstd.mean().item()
             losses['action_logstd_max'] = self.policy.action_logstd.max().item()
             losses['action_std_mean'] = self.policy.action_logstd.exp().mean().item()
-        y_pred = val.flatten()
-        y_true = advantages.flatten() + val.flatten()
+        # Combined value V = sum_g w_g V_g against the combined return.
+        y_pred = (val * w).sum(-1).flatten()
+        y_true = ((advantages + val) * w).sum(-1).flatten()
         var_y = y_true.var()
         explained_var = torch.nan if var_y == 0 else (1 - (y_true - y_pred).var() / var_y).item()
         losses['explained_variance'] = explained_var
         for g in range(self.num_critics):
+            losses[f'group_weight_{g}'] = w[g].item()
             y_pred_g = val[..., g].flatten()
             y_true_g = advantages[..., g].flatten() + y_pred_g
             var_g = y_true_g.var()
