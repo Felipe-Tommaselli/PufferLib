@@ -96,13 +96,13 @@ def stow_hold_metrics(logits, obs, config):
     if coef <= 0.0 or obs_index is None or action_start is None:
         zero = logits.mean.sum() * 0.0
         return zero, zero.detach(), zero.detach()
-    stowed = obs[..., int(obs_index)] > 0.5
+    stowed = (obs[..., int(obs_index)] > 0.5).to(logits.mean.dtype)
     arm_mean = logits.mean.reshape(*obs.shape[:-1], -1)[..., int(action_start):]
-    if not stowed.any():
-        zero = arm_mean.sum() * 0.0
-        return zero, zero.detach(), stowed.float().mean()
-    selected = arm_mean[stowed]
-    return selected.square().mean(), selected.abs().mean().detach(), stowed.float().mean()
+    mask = stowed.unsqueeze(-1)
+    denom = (stowed.sum() * arm_mean.shape[-1]).clamp_min(1.0)
+    loss = (arm_mean.square() * mask).sum() / denom
+    mean_abs = (arm_mean.abs() * mask).sum().detach() / denom
+    return loss, mean_abs, stowed.mean()
 
 class _CudaPtr:
     '''Wraps a raw CUDA pointer so torch.as_tensor can consume it via
@@ -291,15 +291,25 @@ class PuffeRL:
                 if self.vec_critic_obs is None:
                     logits, value, state = self.policy.forward_eval(o_device, self.state)
                     if sym_obs_fn is not None:
+                        was_training = self.policy.training
+                        self.policy.eval()
                         sym_logits, _, sym_state = self.policy.forward_eval(
                             sym_obs_fn(o_device), self.symmetry_state)
+                        self.policy.train(was_training)
                 else:
                     critic_o = torch.as_tensor(self.vec_critic_obs, device=device)
                     logits, value, state = self.policy.forward_eval(o_device, critic_o, self.state)
                     if sym_obs_fn is not None:
-                        mirror_critic = self.symmetry_critic_obs_fn(critic_o)
-                        sym_logits, _, sym_state = self.policy.forward_eval(
-                            sym_obs_fn(o_device), mirror_critic, self.symmetry_state)
+                        if hasattr(self.policy, 'forward_eval_actor'):
+                            sym_logits, sym_state = self.policy.forward_eval_actor(
+                                sym_obs_fn(o_device), self.symmetry_state)
+                        else:
+                            was_training = self.policy.training
+                            self.policy.eval()
+                            mirror_critic = self.symmetry_critic_obs_fn(critic_o)
+                            sym_logits, _, sym_state = self.policy.forward_eval(
+                                sym_obs_fn(o_device), mirror_critic, self.symmetry_state)
+                            self.policy.train(was_training)
                 action, logprob, _ = sample_logits(logits)
                 if sym_obs_fn is not None:
                     mirrored_action = self.symmetry_act_fn(action)
@@ -409,21 +419,37 @@ class PuffeRL:
 
         P = Profile
         prof.mark(0)
+        val_g = val.permute(2, 0, 1).contiguous()
+        rew_g = rew.permute(2, 0, 1).contiguous()
+        adv_g = torch.zeros_like(val_g)
+        for g in range(self.num_critics):
+            compute_puff_advantage(
+                val_g[g], rew_g[g], ter, self.ratio, adv_g[g],
+                config['gamma'], config['gae_lambda'],
+                config['vtrace_rho_clip'], config['vtrace_c_clip'],
+            )
+        row_adv = adv_g.abs().sum(dim=(0, 2))
+        adv_sub = torch.empty(
+            (self.minibatch_segments, ter.shape[1]), dtype=val_g.dtype, device=device
+        )
+        prev_idx = None
         num_minibatches = int(config['replay_ratio'] * self.batch_size / config['minibatch_size'])
         updates = 0
         for mb in range(num_minibatches):
-            # Per-group GAE: run the native scalar advantage kernel once per reward group and stack.
-            # dones (ter) and the policy importance ratio are shared across groups (single actor).
-            advantages = torch.zeros_like(val)
-            for g in range(self.num_critics):
-                adv_g = torch.zeros_like(val[..., g])
-                adv_g = compute_puff_advantage(val[..., g].contiguous(), rew[..., g].contiguous(),
-                    ter, self.ratio, adv_g, config['gamma'],
-                    config['gae_lambda'], config['vtrace_rho_clip'], config['vtrace_c_clip'])
-                advantages[..., g] = adv_g
+            if prev_idx is not None:
+                # Only rows updated by the prior minibatch changed val/ratio; recompute those.
+                ter_sub = ter[prev_idx]
+                ratio_sub = self.ratio[prev_idx]
+                for g in range(self.num_critics):
+                    compute_puff_advantage(
+                        val_g[g, prev_idx], rew_g[g, prev_idx], ter_sub, ratio_sub, adv_sub,
+                        config['gamma'], config['gae_lambda'],
+                        config['vtrace_rho_clip'], config['vtrace_c_clip'],
+                    )
+                    adv_g[g, prev_idx] = adv_sub
+                row_adv[prev_idx] = adv_g[:, prev_idx].abs().sum(dim=(0, 2))
 
-            adv = advantages.abs().sum(axis=(1, 2))
-            prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
+            prio_weights = torch.nan_to_num(row_adv**a, 0, 0, 0)
             prio_probs = (prio_weights + 1e-6)/(prio_weights.sum() + 1e-6)
             idx = torch.multinomial(prio_probs,
                 self.minibatch_segments, replacement=True)
@@ -433,9 +459,9 @@ class PuffeRL:
             mb_critic_obs = critic_obs[idx] if critic_obs is not None else None
             mb_actions = act[idx]
             mb_logprobs = lp[idx]
-            mb_values = val[idx]
-            mb_returns = advantages[idx] + mb_values
-            mb_advantages = advantages[idx]
+            mb_values = val_g[:, idx].permute(1, 2, 0)
+            mb_advantages = adv_g[:, idx].permute(1, 2, 0)
+            mb_returns = mb_advantages + mb_values
 
             # SGMA: append mirrored trajectories and use their independently propagated memory.
             n_real = idx.shape[0]
@@ -516,8 +542,8 @@ class PuffeRL:
             v_clipped = mb_values + torch.clamp(newvalue - mb_values, -vf_clip, vf_clip)
             v_loss_unclipped = (newvalue - mb_returns) ** 2
             v_loss_clipped = (v_clipped - mb_returns) ** 2
-            v_loss = 0.5*torch.max(v_loss_unclipped, v_loss_clipped).mean(dim=(0, 1)).sum()
             v_loss_groups = 0.5*torch.max(v_loss_unclipped, v_loss_clipped).mean(dim=(0, 1))
+            v_loss = v_loss_groups.sum()
 
             entropy_loss = entropy.mean()
             stow_hold_loss, stow_arm_mean_abs, stow_sample_fraction = stow_hold_metrics(
@@ -525,16 +551,17 @@ class PuffeRL:
             )
             loss = (pg_loss + config['vf_coef']*v_loss - config['ent_coef']*entropy_loss
                     + float(config.get('stow_hold_coef', 0.0))*stow_hold_loss)
-            val[idx] = newvalue[:n_real].detach().float()
+            val_g[:, idx] = newvalue[:n_real].detach().float().permute(2, 0, 1)
+            prev_idx = idx
 
-            losses['policy_loss'] += pg_loss
-            losses['value_loss'] += v_loss
+            losses['policy_loss'] += pg_loss.detach()
+            losses['value_loss'] += v_loss.detach()
             for g in range(self.num_critics):
-                losses[f'value_loss_{g}'] += v_loss_groups[g]
-            losses['entropy'] += entropy_loss
-            losses['stow_hold_loss'] += stow_hold_loss
+                losses[f'value_loss_{g}'] += v_loss_groups[g].detach()
+            losses['entropy'] += entropy_loss.detach()
+            losses['stow_hold_loss'] += stow_hold_loss.detach()
             losses['stow_hold_weighted'] += (
-                float(config.get('stow_hold_coef', 0.0))*stow_hold_loss
+                float(config.get('stow_hold_coef', 0.0))*stow_hold_loss.detach()
             )
             losses['stow_arm_mean_abs'] += stow_arm_mean_abs
             losses['stow_sample_fraction'] += stow_sample_fraction
@@ -571,6 +598,8 @@ class PuffeRL:
             losses['action_logstd_mean'] = self.policy.action_logstd.mean().item()
             losses['action_logstd_max'] = self.policy.action_logstd.max().item()
             losses['action_std_mean'] = self.policy.action_logstd.exp().mean().item()
+        val = val_g.permute(1, 2, 0)
+        advantages = adv_g.permute(1, 2, 0)
         y_pred = val.flatten()
         y_true = advantages.flatten() + val.flatten()
         var_y = y_true.var()
