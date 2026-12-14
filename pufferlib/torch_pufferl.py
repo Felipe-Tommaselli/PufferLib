@@ -98,11 +98,10 @@ def stow_hold_metrics(logits, obs, config):
         return zero, zero.detach(), zero.detach()
     stowed = obs[..., int(obs_index)] > 0.5
     arm_mean = logits.mean.reshape(*obs.shape[:-1], -1)[..., int(action_start):]
-    if not stowed.any():
-        zero = arm_mean.sum() * 0.0
-        return zero, zero.detach(), stowed.float().mean()
-    selected = arm_mean[stowed]
-    return selected.square().mean(), selected.abs().mean().detach(), stowed.float().mean()
+    selected = torch.where(stowed.unsqueeze(-1), arm_mean, 0.0)
+    count = (stowed.sum() * arm_mean.shape[-1]).clamp_min(1)
+    return (selected.square().sum() / count, selected.abs().sum().detach() / count,
+        stowed.float().mean())
 
 class _CudaPtr:
     '''Wraps a raw CUDA pointer so torch.as_tensor can consume it via
@@ -329,15 +328,14 @@ class PuffeRL:
             if self.gpu:
                 actions_flat = actions_flat.cuda()
                 self._vec.gpu_step(actions_flat.data_ptr())
-                torch.cuda.synchronize()
             else:
                 self._vec.cpu_step(actions_flat.data_ptr())
 
             o, r, d = self.vec_obs, self.vec_rewards, self.vec_terminals
             timeout = self.vec_timeouts if self.vec_timeouts is not None else timeout.zero_()
             prof.mark(3)
-            prof.elapsed(P.EVAL_GPU, 1, 2)
-            prof.elapsed(P.EVAL_ENV, 2, 3)
+            prof.queue(P.EVAL_GPU, 1, 2)
+            prof.queue(P.EVAL_ENV, 2, 3)
 
         prof.mark(1)
         prof.elapsed(P.ROLLOUT, 0, 1)
@@ -476,7 +474,7 @@ class PuffeRL:
                 )
             actions, newlogprob, entropy = sample_logits(logits, action=mb_actions)
             prof.mark(2)
-            prof.elapsed(P.TRAIN_FORWARD, 1, 2)
+            prof.queue(P.TRAIN_FORWARD, 1, 2)
 
             newlogprob = newlogprob.reshape(mb_logprobs.shape)
             logratio = newlogprob - mb_logprobs
@@ -679,19 +677,31 @@ class Profile:
         self.gpu = gpu
         if gpu:
             self._events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+            self._queued = []
         else:
             self._stamps = [0.0] * 4
 
     def mark(self, idx):
         if self.gpu:
+            self._events[idx] = torch.cuda.Event(enable_timing=True)
             self._events[idx].record()
         else:
             self._stamps[idx] = time.perf_counter()
+
+    def queue(self, idx, start_ev, end_ev):
+        '''Deferred elapsed: read at the next elapsed(), so the host never waits mid-loop.'''
+        if self.gpu:
+            self._queued.append((idx, self._events[start_ev], self._events[end_ev]))
+        else:
+            self.elapsed(idx, start_ev, end_ev)
 
     def elapsed(self, idx, start_ev, end_ev):
         if self.gpu:
             self._events[end_ev].synchronize()
             self.accum[idx] += self._events[start_ev].elapsed_time(self._events[end_ev])
+            for i, start, end in self._queued:
+                self.accum[i] += start.elapsed_time(end)
+            self._queued.clear()
         else:
             self.accum[idx] += (self._stamps[end_ev] - self._stamps[start_ev]) * 1000.0
 
